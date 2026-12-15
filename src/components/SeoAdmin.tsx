@@ -1,5 +1,6 @@
 import React, { useState, useEffect } from 'react';
 import { Sparkles, Globe, RefreshCw, ExternalLink, CheckCircle2, Search, FileText, Check, AlertCircle } from 'lucide-react';
+import { supabase } from '../lib/supabase';
 
 interface SeoPageItem {
   slug: string;
@@ -18,10 +19,18 @@ export const SeoAdmin: React.FC = () => {
   const [generating, setGenerating] = useState(false);
   const [generateMessage, setGenerateMessage] = useState<{ text: string; type: 'success' | 'error' } | null>(null);
 
+  const getAuthHeaders = async (): Promise<HeadersInit> => {
+    const { data: { session } } = await supabase.auth.getSession();
+    return session?.access_token
+      ? { Authorization: `Bearer ${session.access_token}` }
+      : {};
+  };
+
   const fetchPages = async () => {
     try {
       setLoading(true);
-      const res = await fetch('/api/seo/pages');
+      const headers = await getAuthHeaders();
+      const res = await fetch('/api/seo/pages', { headers });
       const data = await res.json();
       if (data.pages) {
         setPages(data.pages);
@@ -41,7 +50,8 @@ export const SeoAdmin: React.FC = () => {
     try {
       setGenerating(true);
       setGenerateMessage(null);
-      const res = await fetch('/api/seo/generate-pages', { method: 'POST' });
+      const headers = await getAuthHeaders();
+      const res = await fetch('/api/seo/generate-pages', { method: 'POST', headers });
       const data = await res.json();
       if (data.success) {
         setGenerateMessage({

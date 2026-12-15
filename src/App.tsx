@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, Suspense } from 'react';
 import { Header } from './components/Header';
 import { HeroSection } from './components/HeroSection';
 import { RealisationGrid1 } from './components/RealisationGrid1';
@@ -10,16 +10,23 @@ import { BlogSection } from './components/BlogSection';
 import { ContactSection } from './components/ContactSection';
 import { Footer } from './components/Footer';
 import { TrailerModal, AppDownloadModal, SearchModal, LoginModal } from './components/Modals';
-import { AdminDashboard } from './components/AdminDashboard';
 import { ClientDashboard } from './components/ClientDashboard';
 import { WhatsAppWidget } from './components/WhatsAppWidget';
 import { LegalPage } from "./components/LegalPage";
+import { NotFound404 } from './components/NotFound404';
+import { AdminAuthGate } from './components/AdminAuthGate';
 import { ProjectItem } from './types';
 import { VIGNETTE_PROJECTS } from './data/tonssData';
 import { ArrowUp, Loader2, MessageCircle } from 'lucide-react';
 import { motion, AnimatePresence } from 'motion/react';
 import { supabase, isSupabaseConfigured } from './lib/supabase';
+import { isSecretAdminPath, isBlockedProbePath } from './lib/adminRoute';
 import type { User } from '@supabase/supabase-js';
+
+// Chargement dynamique sécurisé : le chunk admin n'est jamais téléchargé sur les routes publiques
+const AdminDashboard = React.lazy(() =>
+  import('./components/AdminDashboard').then((m) => ({ default: m.AdminDashboard }))
+);
 
 export default function App() {
   const [selectedTrailerProject, setSelectedTrailerProject] = useState<ProjectItem | null>(null);
@@ -30,20 +37,71 @@ export default function App() {
 
   const [currentUser, setCurrentUser] = useState<User | null>(null);
   const [isAdmin, setIsAdmin] = useState(false);
+  const [serverAdminVerified, setServerAdminVerified] = useState(false);
   const [isClient, setIsClient] = useState(false);
   const [authLoading, setAuthLoading] = useState(true);
   const [currentHash, setCurrentHash] = useState(window.location.hash);
+  const [currentPath, setCurrentPath] = useState(window.location.pathname);
+
+  const onSecretAdminRoute = isSecretAdminPath(currentPath);
+  const onBlockedProbeRoute = isBlockedProbePath(currentPath);
+
+  // Injection dynamique de noindex, nofollow, noarchive sur la route secrète
+  useEffect(() => {
+    if (!onSecretAdminRoute) return;
+    let robotsMeta = document.querySelector('meta[name="robots"]');
+    const previousContent = robotsMeta?.getAttribute('content') || '';
+    if (!robotsMeta) {
+      robotsMeta = document.createElement('meta');
+      robotsMeta.setAttribute('name', 'robots');
+      document.head.appendChild(robotsMeta);
+    }
+    robotsMeta.setAttribute('content', 'noindex, nofollow, noarchive');
+    return () => {
+      if (robotsMeta && previousContent) {
+        robotsMeta.setAttribute('content', previousContent);
+      }
+    };
+  }, [onSecretAdminRoute]);
+
+  const verifyServerAdminSession = async (): Promise<boolean> => {
+    try {
+      const { data: { session } } = await supabase.auth.getSession();
+      if (!session?.access_token) {
+        setServerAdminVerified(false);
+        return false;
+      }
+      const res = await fetch('/api/admin/auth/session', {
+        headers: { Authorization: `Bearer ${session.access_token}` },
+      });
+      if (res.ok) {
+        const payload = await res.json();
+        const ok = Boolean(payload?.authenticated);
+        setServerAdminVerified(ok);
+        return ok;
+      }
+    } catch {
+      // Ignore network errors
+    }
+    setServerAdminVerified(false);
+    return false;
+  };
 
   // Global keybindings and auth listener
   useEffect(() => {
     const handleHashChange = () => setCurrentHash(window.location.hash);
+    const handlePopState = () => setCurrentPath(window.location.pathname);
 
     const resolveUserRole = async (user: User | null) => {
       setCurrentUser(user);
       if (user) {
-        if (user.email === 'deeloc2045@gmail.com' || user.email === 'deeloc2045agmail.com') {
+        const jwtRole = user.app_metadata?.role;
+        if (jwtRole === 'super_admin' || jwtRole === 'admin') {
           setIsAdmin(true);
           setIsClient(false);
+          if (isSecretAdminPath(window.location.pathname)) {
+            await verifyServerAdminSession();
+          }
           setAuthLoading(false);
           return;
         }
@@ -56,29 +114,37 @@ export default function App() {
             .maybeSingle();
 
           if (!error && userRow) {
-            if (userRow.role === 'admin') {
+            if (userRow.role === 'super_admin' || userRow.role === 'admin') {
               setIsAdmin(true);
               setIsClient(false);
+              if (isSecretAdminPath(window.location.pathname)) {
+                await verifyServerAdminSession();
+              }
             } else if (userRow.role === 'client') {
               setIsAdmin(false);
+              setServerAdminVerified(false);
               setIsClient(true);
             } else {
               setIsAdmin(false);
+              setServerAdminVerified(false);
               setIsClient(false);
               await supabase.auth.signOut();
             }
           } else {
             setIsAdmin(false);
+            setServerAdminVerified(false);
             setIsClient(false);
             await supabase.auth.signOut();
           }
         } catch (error) {
           console.error("Error checking role:", error);
           setIsAdmin(false);
+          setServerAdminVerified(false);
           setIsClient(false);
         }
       } else {
         setIsAdmin(false);
+        setServerAdminVerified(false);
         setIsClient(false);
       }
       setAuthLoading(false);
@@ -111,11 +177,13 @@ export default function App() {
     };
 
     window.addEventListener('hashchange', handleHashChange);
+    window.addEventListener('popstate', handlePopState);
     window.addEventListener('keydown', handleKeyDown);
     window.addEventListener('scroll', handleScroll, { passive: true });
 
     return () => {
       window.removeEventListener('hashchange', handleHashChange);
+      window.removeEventListener('popstate', handlePopState);
       window.removeEventListener('keydown', handleKeyDown);
       window.removeEventListener('scroll', handleScroll);
       authSubscription?.unsubscribe();
@@ -157,6 +225,10 @@ export default function App() {
     window.scrollTo({ top: 0, behavior: 'smooth' });
   };
 
+  if (onBlockedProbeRoute) {
+    return <NotFound404 />;
+  }
+
   if (authLoading) {
     return (
       <div className="min-h-screen bg-[#121212] flex items-center justify-center">
@@ -165,19 +237,44 @@ export default function App() {
     );
   }
 
-  if (currentUser) {
-    if (isAdmin) {
-      return <AdminDashboard />;
+  // Route secrète admin : exiger authentification + vérification serveur avant de charger le chunk AdminDashboard
+  if (onSecretAdminRoute) {
+    if (currentUser && isAdmin && serverAdminVerified) {
+      return (
+        <Suspense
+          fallback={
+            <div className="min-h-screen bg-[#121212] flex items-center justify-center">
+              <Loader2 className="w-8 h-8 text-[#FFD700] animate-spin" />
+            </div>
+          }
+        >
+          <AdminDashboard />
+        </Suspense>
+      );
     }
+
+    return (
+      <AdminAuthGate
+        onAuthenticated={async () => {
+          setIsAdmin(true);
+          await verifyServerAdminSession();
+        }}
+      />
+    );
+  }
+
+  if (currentUser) {
     if (isClient) {
       return <ClientDashboard />;
     }
-    // Return loading while waiting for signOut to process
-    return (
-      <div className="min-h-screen bg-[#121212] flex items-center justify-center">
-        <Loader2 className="w-8 h-8 text-[#FFD700] animate-spin" />
-      </div>
-    );
+    if (!isAdmin) {
+      // Return loading while waiting for signOut to process
+      return (
+        <div className="min-h-screen bg-[#121212] flex items-center justify-center">
+          <Loader2 className="w-8 h-8 text-[#FFD700] animate-spin" />
+        </div>
+      );
+    }
   }
 
   return (

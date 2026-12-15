@@ -1,18 +1,79 @@
-import 'dotenv/config';
+import dotenv from 'dotenv';
 import express from 'express';
 import path from 'path';
 import fs from 'fs';
+
+dotenv.config({ path: '.env.local', override: true });
+dotenv.config();
 import { createServer as createViteServer } from 'vite';
 import nodemailer from 'nodemailer';
 import { SeoAiService, SEO_PAGES_DEFINITIONS } from './server/seoAi';
 import { createSupabaseServerClient, createSupabaseAdminClient } from './server/supabase';
+import {
+  validateAdminLoginPayload,
+  validateInviteClientPayload,
+  validateUuidParam,
+  validateSendEmailPayload,
+  escapeHtml,
+} from './server/validation';
+import {
+  getAdminSecretPath,
+  isBlockedAdminProbePath,
+  getClientIp,
+  checkAdminLoginBlock,
+  recordAdminLoginFailure,
+  recordHoneypotTrigger,
+  resetAdminLoginFailures,
+  logSecurityAudit,
+} from './server/security';
 
 async function startServer() {
   const app = express();
   const PORT = 3000;
+  const isProduction = process.env.NODE_ENV === 'production';
+  const adminSecretPath = getAdminSecretPath();
 
-  // Middleware pour parser le JSON
-  app.use(express.json());
+  app.disable('x-powered-by');
+  app.set('trust proxy', 1);
+
+  // En-têtes de sécurité globaux & pare-feu anti-robots / anti-fuite JSON
+  app.use((req, res, next) => {
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('X-Frame-Options', 'DENY');
+    res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
+
+    const reqPath = req.path.toLowerCase();
+
+    // Bloquer immédiatement les routes admin prévisibles et sondes de bots (404 neutre)
+    if (isBlockedAdminProbePath(reqPath)) {
+      res.setHeader('X-Robots-Tag', 'noindex, nofollow, noarchive');
+      return res.status(404).type('text/plain').send('404 Not Found');
+    }
+
+    // Interdire l'exposition de tout fichier JSON statique
+    if (reqPath.endsWith('.json')) {
+      return res.status(404).type('text/plain').send('404 Not Found');
+    }
+
+    // Empêcher l'indexation des routes API et de la route secrète admin
+    if (reqPath.startsWith('/api/') || reqPath === adminSecretPath.toLowerCase()) {
+      res.setHeader('X-Robots-Tag', 'noindex, nofollow, noarchive');
+      res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, private');
+    }
+
+    next();
+  });
+
+  // Middleware pour parser le JSON avec limite de taille
+  app.use(express.json({ limit: '1mb' }));
+
+  // Rejeter proprement les JSON malformés sans exposer de stack trace
+  app.use((err: any, _req: express.Request, res: express.Response, next: express.NextFunction) => {
+    if (err && err.type === 'entity.parse.failed') {
+      return res.status(400).json({ success: false, error: 'Payload JSON malformé.' });
+    }
+    next(err);
+  });
 
   // ==========================================
   // CONFIGURATION SMTP (Service d'envoi d'emails)
@@ -47,8 +108,11 @@ async function startServer() {
     });
   }
 
-  // Vérifier le statut de la configuration SMTP
-  app.get('/api/smtp/status', (req, res) => {
+  // Vérifier le statut de la configuration SMTP (Admin uniquement)
+  app.get('/api/smtp/status', async (req, res) => {
+    const ctx = await verifyAdminRequest(req, res);
+    if (!ctx) return;
+
     const rawHost = (process.env.SMTP_HOST || '').trim();
     const rawUser = (process.env.SMTP_USER || '').trim();
     const rawPass = (process.env.SMTP_PASS || '').trim();
@@ -73,8 +137,11 @@ async function startServer() {
     });
   });
 
-  // Tester la connexion SMTP
+  // Tester la connexion SMTP (Admin uniquement)
   app.post('/api/smtp/test', async (req, res) => {
+    const ctx = await verifyAdminRequest(req, res);
+    if (!ctx) return;
+
     try {
       const transporter = getMailTransporter();
       if (!transporter) {
@@ -91,10 +158,10 @@ async function startServer() {
       });
     } catch (err: any) {
       console.error("Erreur de test SMTP:", err);
-      const errMsg = err.message || "";
+      const errMsg = isProduction ? "Échec de connexion au serveur SMTP." : (err.message || "");
       let diagnostic = "";
 
-      if (errMsg.includes("535") || errMsg.includes("BadCredentials") || errMsg.includes("authentication failed")) {
+      if (!isProduction && (errMsg.includes("535") || errMsg.includes("BadCredentials") || errMsg.includes("authentication failed"))) {
         if (process.env.SMTP_HOST?.includes("gmail")) {
           diagnostic = "Erreur d'authentification Gmail (535 BadCredentials). Deux cas fréquents : (1) Votre domaine tonssproduction.com est hébergé sur Spacemail (Spaceship), utilisez SMTP_HOST=mail.spacemail.com et SMTP_PORT=465 avec le mot de passe de votre boîte mail. (2) Si vous utilisez un compte @gmail.com, Google exige un 'Mot de passe d'application' de 16 caractères et non votre mot de passe habituel.";
         } else if (process.env.SMTP_HOST?.includes("spacemail")) {
@@ -102,7 +169,7 @@ async function startServer() {
         } else {
           diagnostic = "Identifiants SMTP invalides (535). Vérifiez l'adresse email et le mot de passe.";
         }
-      } else if (errMsg.includes("ETIMEDOUT") || errMsg.includes("ECONNREFUSED")) {
+      } else if (!isProduction && (errMsg.includes("ETIMEDOUT") || errMsg.includes("ECONNREFUSED"))) {
         diagnostic = "Délai d'attente dépassé ou connexion refusée. Vérifiez le port (465 pour SSL ou 587 pour TLS).";
       }
 
@@ -116,14 +183,21 @@ async function startServer() {
 
   // API Envoi d'email de contact (formulaire client)
   app.post('/api/send-email', async (req, res) => {
-    const { name, email, phone, service, budget, message } = req.body;
-
-    if (!name || !email || !message) {
+    const parsed = validateSendEmailPayload(req.body);
+    if (!parsed.success) {
       return res.status(400).json({
         success: false,
-        error: "Nom, email et message sont obligatoires.",
+        error: parsed.error,
       });
     }
+
+    const { name, email, phone, service, budget, message } = parsed.data;
+    const safeName = escapeHtml(name);
+    const safeEmail = escapeHtml(email);
+    const safePhone = phone ? escapeHtml(phone) : '';
+    const safeService = service ? escapeHtml(service) : '';
+    const safeBudget = budget ? escapeHtml(budget) : '';
+    const safeMessage = escapeHtml(message);
 
     const transporter = getMailTransporter();
 
@@ -158,16 +232,16 @@ async function startServer() {
             </div>
             
             <div style="background-color: #18181b; padding: 18px; border-radius: 8px; margin-bottom: 20px; border-left: 4px solid #FFD700;">
-              <p style="margin: 6px 0;"><strong>Client / Expéditeur :</strong> ${name}</p>
-              <p style="margin: 6px 0;"><strong>Email :</strong> <a href="mailto:${email}" style="color: #FFD700; text-decoration: none;">${email}</a></p>
-              ${phone ? `<p style="margin: 6px 0;"><strong>Téléphone :</strong> <a href="tel:${phone}" style="color: #38bdf8; text-decoration: none;">${phone}</a></p>` : ''}
-              ${service ? `<p style="margin: 6px 0;"><strong>Service souhaité :</strong> ${service}</p>` : ''}
-              ${budget ? `<p style="margin: 6px 0;"><strong>Budget estimé :</strong> ${budget}</p>` : ''}
+              <p style="margin: 6px 0;"><strong>Client / Expéditeur :</strong> ${safeName}</p>
+              <p style="margin: 6px 0;"><strong>Email :</strong> <a href="mailto:${safeEmail}" style="color: #FFD700; text-decoration: none;">${safeEmail}</a></p>
+              ${safePhone ? `<p style="margin: 6px 0;"><strong>Téléphone :</strong> <a href="tel:${safePhone}" style="color: #38bdf8; text-decoration: none;">${safePhone}</a></p>` : ''}
+              ${safeService ? `<p style="margin: 6px 0;"><strong>Service souhaité :</strong> ${safeService}</p>` : ''}
+              ${safeBudget ? `<p style="margin: 6px 0;"><strong>Budget estimé :</strong> ${safeBudget}</p>` : ''}
             </div>
 
             <div style="background-color: #18181b; padding: 18px; border-radius: 8px;">
               <h4 style="color: #FFD700; margin-top: 0; margin-bottom: 10px;">Message du client :</h4>
-              <p style="white-space: pre-wrap; line-height: 1.6; color: #e2e8f0; margin: 0;">${message}</p>
+              <p style="white-space: pre-wrap; line-height: 1.6; color: #e2e8f0; margin: 0;">${safeMessage}</p>
             </div>
 
             <div style="text-align: center; margin-top: 24px; font-size: 11px; color: #64748b;">
@@ -192,9 +266,9 @@ async function startServer() {
               </div>
               
               <div style="background-color: #18181b; padding: 20px; border-radius: 8px; line-height: 1.6;">
-                <p>Bonjour <strong>${name}</strong>,</p>
+                <p>Bonjour <strong>${safeName}</strong>,</p>
                 <p>Nous vous remercions d'avoir contacté <strong>TONSS Production</strong>.</p>
-                <p>Votre demande concernant <strong>« ${service || 'votre projet'} »</strong> a bien été transmise à notre équipe de production et à nos architectes technologiques.</p>
+                <p>Votre demande concernant <strong>« ${safeService || 'votre projet'} »</strong> a bien été transmise à notre équipe de production et à nos architectes technologiques.</p>
                 <p>Nous étudions vos besoins et reviendrons vers vous sous un délai de <strong>24 heures ouvrées</strong>.</p>
               </div>
 
@@ -230,7 +304,10 @@ async function startServer() {
 
   // 1. Vérification du Webhook par Meta (GET)
   app.get('/api/webhook/whatsapp', (req, res) => {
-    const verify_token = process.env.WHATSAPP_VERIFY_TOKEN || 'mon_super_token_secret';
+    const verify_token = (process.env.WHATSAPP_VERIFY_TOKEN || '').trim();
+    if (!verify_token) {
+      return res.sendStatus(503);
+    }
     
     // Parse les paramètres de l'URL
     const mode = req.query['hub.mode'];
@@ -282,13 +359,34 @@ async function startServer() {
   // ==========================================
   // SUPABASE SSR & ADMIN API ROUTES
   // ==========================================
+  async function resolveCallerAdminRole(
+    supabaseAdmin: NonNullable<ReturnType<typeof createSupabaseAdminClient>>,
+    caller: { id: string; app_metadata?: Record<string, any> }
+  ): Promise<'super_admin' | 'admin' | null> {
+    const jwtRole = caller.app_metadata?.role;
+    if (jwtRole === 'super_admin' || jwtRole === 'admin') {
+      return jwtRole;
+    }
+
+    const { data: profile } = await supabaseAdmin
+      .from('users')
+      .select('role')
+      .eq('id', caller.id)
+      .maybeSingle();
+
+    if (profile?.role === 'super_admin' || profile?.role === 'admin') {
+      return profile.role;
+    }
+    return null;
+  }
+
   async function verifyAdminRequest(req: express.Request, res: express.Response) {
     const supabaseAdmin = createSupabaseAdminClient();
     const supabaseServer = createSupabaseServerClient(req, res);
     if (!supabaseAdmin || !supabaseServer) {
       res.status(503).json({
         success: false,
-        error: "Supabase serveur non configuré (SUPABASE_URL / SUPABASE_SERVICE_ROLE_KEY manquants).",
+        error: "Service d'authentification indisponible.",
       });
       return null;
     }
@@ -306,33 +404,202 @@ async function startServer() {
       return null;
     }
 
-    const isSuperAdmin =
-      caller.email === 'deeloc2045@gmail.com' || caller.email === 'deeloc2045agmail.com';
-
-    if (!isSuperAdmin) {
-      const { data: profile } = await supabaseAdmin
-        .from('users')
-        .select('role')
-        .eq('id', caller.id)
-        .maybeSingle();
-
-      if (profile?.role !== 'admin') {
-        res.status(403).json({ success: false, error: "Accès administrateur requis." });
-        return null;
-      }
+    const adminRole = await resolveCallerAdminRole(supabaseAdmin, caller);
+    if (!adminRole) {
+      res.status(403).json({ success: false, error: "Accès interdit." });
+      return null;
     }
 
-    return { supabaseAdmin, caller };
+    return { supabaseAdmin, caller, adminRole };
   }
+
+  // Vérification de session admin côté serveur (avant même de charger le chunk AdminDashboard)
+  app.get('/api/admin/auth/session', async (req, res) => {
+    const ctx = await verifyAdminRequest(req, res);
+    if (!ctx) return;
+
+    return res.json({
+      authenticated: true,
+      role: ctx.adminRole,
+      userId: ctx.caller.id,
+      email: ctx.caller.email,
+    });
+  });
+
+  // Connexion Admin durcie : Honeypot + Rate Limiting (3 essais -> 15 min) + Audit + 2FA
+  app.post('/api/admin/auth/login', async (req, res) => {
+    const ip = getClientIp(req);
+    const userAgent = String(req.headers['user-agent'] || '').slice(0, 300);
+    const supabaseAdmin = createSupabaseAdminClient();
+    const supabaseServer = createSupabaseServerClient(req, res);
+
+    if (!supabaseServer) {
+      return res.status(503).json({
+        success: false,
+        error: "Service d'authentification indisponible.",
+      });
+    }
+
+    // 1. Vérifier si l'IP est déjà bloquée (Rate limit ou Honeypot)
+    const preCheck = checkAdminLoginBlock(ip);
+    if (preCheck.blocked) {
+      res.setHeader('Retry-After', String(preCheck.retryAfterSeconds || 900));
+      return res.status(429).json({
+        success: false,
+        blocked: true,
+        retryAfterSeconds: preCheck.retryAfterSeconds,
+        error: preCheck.reason || "Trop de tentatives. Compte bloqué temporairement.",
+      });
+    }
+
+    // 2. Validation stricte du payload JSON
+    const parsed = validateAdminLoginPayload(req.body);
+    if (!parsed.success) {
+      return res.status(400).json({ success: false, error: parsed.error });
+    }
+
+    const { email, password, website_url, totpCode } = parsed.data;
+
+    // 3. Détection Honeypot (champ piège invisible website_url)
+    if (website_url && website_url.length > 0) {
+      await recordHoneypotTrigger(ip, email, userAgent, supabaseAdmin);
+      return res.status(403).json({
+        success: false,
+        blocked: true,
+        error: "Requête rejetée par le pare-feu applicatif.",
+      });
+    }
+
+    const emailBlockCheck = checkAdminLoginBlock(ip, email);
+    if (emailBlockCheck.blocked) {
+      res.setHeader('Retry-After', String(emailBlockCheck.retryAfterSeconds || 900));
+      return res.status(429).json({
+        success: false,
+        blocked: true,
+        retryAfterSeconds: emailBlockCheck.retryAfterSeconds,
+        error: emailBlockCheck.reason || "Trop de tentatives.",
+      });
+    }
+
+    try {
+      const { data, error } = await supabaseServer.auth.signInWithPassword({
+        email,
+        password,
+      });
+
+      if (error || !data.user || !data.session) {
+        const failInfo = await recordAdminLoginFailure(ip, email, userAgent, supabaseAdmin);
+        if (failInfo.blockedNow) {
+          res.setHeader('Retry-After', String(failInfo.retryAfterSeconds || 900));
+          return res.status(429).json({
+            success: false,
+            blocked: true,
+            retryAfterSeconds: failInfo.retryAfterSeconds,
+            error: "Trop de tentatives échouées. Formulaire bloqué pendant 15 minutes.",
+          });
+        }
+        return res.status(401).json({
+          success: false,
+          remainingAttempts: failInfo.remainingAttempts,
+          error: "Identifiants invalides.",
+        });
+      }
+
+      // Vérifier le rôle super_admin / admin
+      const adminRole = supabaseAdmin
+        ? await resolveCallerAdminRole(supabaseAdmin, data.user)
+        : (data.user.app_metadata?.role === 'super_admin' || data.user.app_metadata?.role === 'admin'
+            ? data.user.app_metadata.role
+            : null);
+
+      if (!adminRole) {
+        await supabaseServer.auth.signOut();
+        const failInfo = await recordAdminLoginFailure(ip, email, userAgent, supabaseAdmin);
+        return res.status(failInfo.blockedNow ? 429 : 403).json({
+          success: false,
+          blocked: failInfo.blockedNow,
+          retryAfterSeconds: failInfo.retryAfterSeconds,
+          error: "Accès refusé.",
+        });
+      }
+
+      // Vérification 2FA (TOTP MFA) si un facteur vérifié est activé sur le compte
+      const { data: factorsData } = await supabaseServer.auth.mfa.listFactors();
+      const verifiedTotp = factorsData?.totp?.find((f) => f.status === 'verified');
+      if (verifiedTotp) {
+        if (!totpCode) {
+          await supabaseServer.auth.signOut();
+          return res.status(200).json({
+            success: false,
+            requiresMfa: true,
+            message: "Authentification à deux facteurs (2FA) requise.",
+          });
+        }
+
+        const { data: challengeData, error: challengeErr } =
+          await supabaseServer.auth.mfa.challenge({ factorId: verifiedTotp.id });
+        if (challengeErr || !challengeData) {
+          await supabaseServer.auth.signOut();
+          return res.status(401).json({
+            success: false,
+            error: "Impossible d'initier la vérification 2FA.",
+          });
+        }
+
+        const { error: verifyErr } = await supabaseServer.auth.mfa.verify({
+          factorId: verifiedTotp.id,
+          challengeId: challengeData.id,
+          code: totpCode,
+        });
+        if (verifyErr) {
+          await supabaseServer.auth.signOut();
+          const failInfo = await recordAdminLoginFailure(ip, email, userAgent, supabaseAdmin);
+          return res.status(failInfo.blockedNow ? 429 : 401).json({
+            success: false,
+            blocked: failInfo.blockedNow,
+            retryAfterSeconds: failInfo.retryAfterSeconds,
+            error: "Code 2FA invalide.",
+          });
+        }
+      }
+
+      resetAdminLoginFailures(ip, email);
+      await logSecurityAudit(supabaseAdmin, {
+        ipAddress: ip,
+        userEmail: email,
+        userId: data.user.id,
+        eventType: 'admin_login_success',
+        details: `Connexion admin réussie (${adminRole}).`,
+        userAgent,
+      });
+
+      return res.json({
+        success: true,
+        role: adminRole,
+        session: data.session,
+        user: {
+          id: data.user.id,
+          email: data.user.email,
+        },
+      });
+    } catch (err) {
+      console.error('Erreur auth admin:', err);
+      return res.status(500).json({
+        success: false,
+        error: "Erreur lors de l'authentification.",
+      });
+    }
+  });
 
   app.post('/api/admin/invite-client', async (req, res) => {
     const ctx = await verifyAdminRequest(req, res);
     if (!ctx) return;
 
-    const email = String(req.body?.email || '').trim().toLowerCase();
-    if (!email) {
-      return res.status(400).json({ success: false, error: "Adresse email requise." });
+    const parsed = validateInviteClientPayload(req.body);
+    if (!parsed.success) {
+      return res.status(400).json({ success: false, error: parsed.error });
     }
+    const { email } = parsed.data;
 
     try {
       const { data, error } = await ctx.supabaseAdmin.auth.admin.inviteUserByEmail(email, {
@@ -343,7 +610,10 @@ async function startServer() {
         if (error.message?.toLowerCase().includes('already') || error.status === 422) {
           return res.status(409).json({ success: false, error: "Cet email est déjà utilisé." });
         }
-        return res.status(400).json({ success: false, error: error.message });
+        return res.status(400).json({
+          success: false,
+          error: isProduction ? "Impossible d'inviter cet utilisateur." : error.message,
+        });
       }
 
       if (data.user) {
@@ -368,7 +638,12 @@ async function startServer() {
     const ctx = await verifyAdminRequest(req, res);
     if (!ctx) return;
 
-    const userId = req.params.id;
+    const parsedId = validateUuidParam(req.params.id);
+    if (!parsedId.success) {
+      return res.status(400).json({ success: false, error: parsedId.error });
+    }
+    const userId = parsedId.data;
+
     try {
       await ctx.supabaseAdmin.from('users').delete().eq('id', userId);
       const { error } = await ctx.supabaseAdmin.auth.admin.deleteUser(userId);
@@ -383,11 +658,14 @@ async function startServer() {
   });
 
   // ==========================================
-  // GOOGLE AI SEO & PAGES D'INDEXATION GOOGLE SEARCH
+  // GOOGLE AI SEO & PAGES D'INDEXATION GOOGLE SEARCH (Admin uniquement)
   // ==========================================
 
   // 1. Liste des pages SEO générées par Google AI
-  app.get('/api/seo/pages', (req, res) => {
+  app.get('/api/seo/pages', async (req, res) => {
+    const ctx = await verifyAdminRequest(req, res);
+    if (!ctx) return;
+
     const pages = SEO_PAGES_DEFINITIONS.map(def => {
       const filePath = path.join(process.cwd(), 'public', 'seo-pages', `${def.slug}.html`);
       const exists = fs.existsSync(filePath);
@@ -413,6 +691,9 @@ async function startServer() {
 
   // 2. Déclencher la génération / actualisation des pages SEO avec Google AI (Gemini)
   app.post('/api/seo/generate-pages', async (req, res) => {
+    const ctx = await verifyAdminRequest(req, res);
+    if (!ctx) return;
+
     try {
       console.log("🤖 Lancement de la génération des pages d'indexation avec Google AI...");
       const result = await SeoAiService.generateAllPages();
@@ -425,7 +706,7 @@ async function startServer() {
       console.error("Erreur génération SEO:", err);
       res.status(500).json({
         success: false,
-        error: err.message || "Erreur lors de la génération avec Google AI"
+        error: isProduction ? "Erreur lors de la génération SEO." : (err.message || "Erreur lors de la génération avec Google AI")
       });
     }
   });
@@ -487,6 +768,16 @@ async function startServer() {
       res.sendFile(path.join(distPath, 'index.html'));
     });
   }
+
+  // Gestionnaire d'erreurs global (masquer les détails internes en production)
+  app.use((err: any, _req: express.Request, res: express.Response, _next: express.NextFunction) => {
+    console.error('Unhandled server error:', err);
+    if (res.headersSent) return;
+    res.status(500).json({
+      success: false,
+      error: isProduction ? 'Erreur interne du serveur.' : (err?.message || 'Erreur interne.'),
+    });
+  });
 
   app.listen(PORT, "0.0.0.0", () => {
     console.log(`Server running on http://localhost:${PORT}`);

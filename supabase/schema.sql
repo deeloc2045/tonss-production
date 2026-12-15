@@ -8,10 +8,24 @@ create extension if not exists "pgcrypto";
 create table if not exists public.users (
   id uuid primary key references auth.users(id) on delete cascade,
   email text not null unique,
-  role text not null default 'user' check (role in ('user', 'client', 'admin')),
+  role text not null default 'user' check (role in ('user', 'client', 'admin', 'super_admin')),
   last_active timestamptz,
   created_at timestamptz not null default now()
 );
+
+create or replace function public.is_super_admin()
+returns boolean
+language sql
+stable
+security definer
+set search_path = public
+as $$
+  select coalesce((auth.jwt() -> 'app_metadata' ->> 'role') = 'super_admin', false)
+  or exists (
+    select 1 from public.users
+    where id = auth.uid() and role = 'super_admin'
+  );
+$$;
 
 create or replace function public.is_admin()
 returns boolean
@@ -20,10 +34,11 @@ stable
 security definer
 set search_path = public
 as $$
-  select exists (
+  select coalesce((auth.jwt() -> 'app_metadata' ->> 'role') in ('super_admin', 'admin'), false)
+  or exists (
     select 1 from public.users
-    where id = auth.uid() and role = 'admin'
-  ) or (auth.jwt() ->> 'email') in ('deeloc2045@gmail.com', 'deeloc2045agmail.com');
+    where id = auth.uid() and role in ('super_admin', 'admin')
+  );
 $$;
 
 create or replace function public.handle_new_user()
@@ -38,8 +53,11 @@ begin
     new.id,
     coalesce(new.email, ''),
     case
-      when new.email in ('deeloc2045@gmail.com', 'deeloc2045agmail.com') then 'admin'
-      else coalesce(new.raw_user_meta_data ->> 'role', 'user')
+      when (new.raw_app_meta_data ->> 'role') in ('super_admin', 'admin', 'client')
+        then (new.raw_app_meta_data ->> 'role')
+      when (new.raw_user_meta_data ->> 'role') = 'client'
+        then 'client'
+      else 'user'
     end
   )
   on conflict (id) do update set email = excluded.email;
@@ -57,19 +75,25 @@ alter table public.users enable row level security;
 drop policy if exists "Users can view own profile or admin all" on public.users;
 create policy "Users can view own profile or admin all"
   on public.users for select
-  using (auth.uid() = id or public.is_admin());
+  using (auth.uid() = id or public.is_super_admin() or public.is_admin());
 
 drop policy if exists "Users can update own presence" on public.users;
 create policy "Users can update own presence"
   on public.users for update
-  using (auth.uid() = id or public.is_admin())
-  with check (auth.uid() = id or public.is_admin());
+  using (auth.uid() = id or public.is_super_admin())
+  with check (
+    public.is_super_admin()
+    or (
+      auth.uid() = id
+      and role = (select u.role from public.users u where u.id = auth.uid())
+    )
+  );
 
 drop policy if exists "Admin can insert or delete users" on public.users;
 create policy "Admin can insert or delete users"
   on public.users for all
-  using (public.is_admin())
-  with check (public.is_admin());
+  using (public.is_super_admin() or public.is_admin())
+  with check (public.is_super_admin() or public.is_admin());
 
 -- ============================================================================
 -- 2. Boutique de Domaines : table domain_orders
@@ -351,6 +375,33 @@ drop policy if exists "Admin read activity_logs" on public.activity_logs;
 create policy "Admin read activity_logs"
   on public.activity_logs for select
   using (public.is_admin());
+
+-- Table de sécurité : journal d'audit (tentatives de connexion, blocages, honeypot)
+create table if not exists public.audit_logs (
+  id uuid primary key default gen_random_uuid(),
+  ip_address text not null default 'unknown',
+  user_email text,
+  user_id uuid references auth.users(id) on delete set null,
+  event_type text not null,
+  details text not null default '',
+  user_agent text default '',
+  created_at timestamptz not null default now()
+);
+
+create index if not exists idx_audit_logs_created_at on public.audit_logs(created_at desc);
+create index if not exists idx_audit_logs_ip on public.audit_logs(ip_address);
+
+alter table public.audit_logs enable row level security;
+drop policy if exists "Super admin read audit_logs" on public.audit_logs;
+create policy "Super admin read audit_logs"
+  on public.audit_logs for select
+  using (public.is_super_admin() or public.is_admin());
+
+drop policy if exists "Super admin manage audit_logs" on public.audit_logs;
+create policy "Super admin manage audit_logs"
+  on public.audit_logs for all
+  using (public.is_super_admin())
+  with check (public.is_super_admin());
 
 -- ============================================================================
 -- 5. Stockage médias (Supabase Storage) & Realtime
