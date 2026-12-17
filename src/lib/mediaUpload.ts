@@ -2,7 +2,7 @@ import { supabase, isSupabaseConfigured } from './supabase';
 
 /**
  * Compresses an image file client-side to ensure it is ultra-lightweight (< 150KB)
- * and safe for Firestore storage. Converts everything to JPEG with optimal compression.
+ * and safe for storage. Converts everything to JPEG with optimal compression.
  */
 export const compressImageFile = (
   file: File,
