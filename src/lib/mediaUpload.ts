@@ -103,6 +103,36 @@ export const ensureCompressedDataUrl = async (dataUrl: string): Promise<string> 
   });
 };
 
+const ALLOWED_IMAGE_MIME_TYPES = new Set([
+  'image/jpeg',
+  'image/png',
+  'image/webp',
+  'image/gif',
+]);
+
+const ALLOWED_VIDEO_MIME_TYPES = new Set([
+  'video/mp4',
+  'video/webm',
+]);
+
+const ALLOWED_DOC_MIME_TYPES = new Set([
+  'application/pdf',
+]);
+
+const MAX_IMAGE_BYTES = 10 * 1024 * 1024; // 10 Mo
+const MAX_VIDEO_BYTES = 50 * 1024 * 1024; // 50 Mo
+const MAX_DOC_BYTES = 20 * 1024 * 1024; // 20 Mo
+
+const MIME_TO_EXT: Record<string, string> = {
+  'image/jpeg': 'jpg',
+  'image/png': 'png',
+  'image/webp': 'webp',
+  'image/gif': 'gif',
+  'video/mp4': 'mp4',
+  'video/webm': 'webm',
+  'application/pdf': 'pdf',
+};
+
 /**
  * Uploads a file to Supabase Storage if possible, with lightweight client-side fallback for images.
  */
@@ -110,19 +140,38 @@ export const processAndUploadFile = async (
   file: File,
   folder: string = 'uploads'
 ): Promise<{ url: string; isCloud: boolean }> => {
-  const isImage = file.type.startsWith('image/');
-  const isVideo = file.type.startsWith('video/');
+  const isImage = ALLOWED_IMAGE_MIME_TYPES.has(file.type);
+  const isVideo = ALLOWED_VIDEO_MIME_TYPES.has(file.type);
+  const isDoc = ALLOWED_DOC_MIME_TYPES.has(file.type);
+
+  if (!isImage && !isVideo && !isDoc) {
+    throw new Error(
+      'Type de fichier non autorisé. Formats acceptés : JPG, PNG, WEBP, GIF, MP4, WEBM, PDF.'
+    );
+  }
+
+  const maxBytes = isImage ? MAX_IMAGE_BYTES : isVideo ? MAX_VIDEO_BYTES : MAX_DOC_BYTES;
+  if (file.size > maxBytes) {
+    throw new Error(
+      `Fichier trop volumineux (max ${Math.round(maxBytes / (1024 * 1024))} Mo).`
+    );
+  }
 
   // 1. Try Supabase Storage upload first
   try {
     if (!isSupabaseConfigured) {
       throw new Error('Supabase non configuré');
     }
-    const cleanFileName = file.name.replace(/[^a-zA-Z0-9.-]/g, '_');
-    const filePath = `${folder}/${Date.now()}_${cleanFileName}`;
+    const safeFolder = folder.replace(/[^a-zA-Z0-9_-]/g, '_');
+    const safeExt = MIME_TO_EXT[file.type] || 'bin';
+    const baseName = file.name
+      .replace(/\.[^.]+$/, '')
+      .replace(/[^a-zA-Z0-9_-]/g, '_')
+      .slice(0, 60);
+    const filePath = `${safeFolder}/${Date.now()}_${baseName}.${safeExt}`;
     const { error: uploadError } = await supabase.storage
       .from('media')
-      .upload(filePath, file, { upsert: false });
+      .upload(filePath, file, { upsert: false, contentType: file.type });
 
     if (uploadError) throw uploadError;
 

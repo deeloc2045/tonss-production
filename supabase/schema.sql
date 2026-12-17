@@ -128,7 +128,7 @@ create policy "Users read own domain orders or admin all"
 drop policy if exists "Authenticated users create own domain orders" on public.domain_orders;
 create policy "Authenticated users create own domain orders"
   on public.domain_orders for insert
-  with check (auth.uid() = user_id or public.is_admin());
+  with check (public.is_admin());
 
 drop policy if exists "Admin updates domain orders" on public.domain_orders;
 create policy "Admin updates domain orders"
@@ -406,9 +406,17 @@ create policy "Super admin manage audit_logs"
 -- ============================================================================
 -- 5. Stockage médias (Supabase Storage) & Realtime
 -- ============================================================================
-insert into storage.buckets (id, name, public)
-values ('media', 'media', true)
-on conflict (id) do nothing;
+insert into storage.buckets (id, name, public, file_size_limit, allowed_mime_types)
+values (
+  'media',
+  'media',
+  true,
+  52428800,
+  array['image/jpeg', 'image/png', 'image/webp', 'image/gif', 'video/mp4', 'video/webm', 'application/pdf']
+)
+on conflict (id) do update set
+  file_size_limit = excluded.file_size_limit,
+  allowed_mime_types = excluded.allowed_mime_types;
 
 drop policy if exists "Public read media bucket" on storage.objects;
 create policy "Public read media bucket"
@@ -438,3 +446,20 @@ begin
     end;
   end loop;
 end $$;
+
+-- ============================================================================
+-- 6. Promotion du compte Super Admin (UID Supabase, sans mot de passe en dur)
+-- ============================================================================
+update auth.users
+set raw_app_meta_data = coalesce(raw_app_meta_data, '{}'::jsonb) || '{"role": "super_admin"}'::jsonb
+where id = 'c67fefa3-7106-4af3-b02f-34f50e78d528'
+  and email = 'deeloc2045@gmail.com';
+
+insert into public.users (id, email, role)
+select id, email, 'super_admin'
+from auth.users
+where id = 'c67fefa3-7106-4af3-b02f-34f50e78d528'
+  and email = 'deeloc2045@gmail.com'
+on conflict (id) do update
+set role = 'super_admin',
+    email = excluded.email;

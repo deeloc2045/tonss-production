@@ -42,6 +42,12 @@ export function getAdminSecretPath(): string {
 
 export function isBlockedAdminProbePath(pathname: string): boolean {
   const lower = pathname.toLowerCase().replace(/\/+$/, '') || '/';
+  // Bloquer tous les dotfiles (.env, .env.local, .git, .DS_Store, etc.) sauf .well-known
+  if (
+    lower.split('/').some((seg) => seg.startsWith('.') && seg !== '.well-known')
+  ) {
+    return true;
+  }
   return BLOCKED_PROBE_PREFIXES.some(
     (prefix) => lower === prefix || lower.startsWith(`${prefix}/`)
   );
